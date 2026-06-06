@@ -84,6 +84,19 @@ extension AXUIElement {
         try attribute(kAXWindowsAttribute, [AXUIElement].self)
     }
 
+    func tabGroupTitles() throws -> [String]? {
+        guard let children = try children() else { return nil }
+        for child in children {
+            guard (try? child.role()) == kAXTabGroupRole as String else { continue }
+            let buttons = ((try? child.children()) ?? []).filter {
+                (try? $0.subrole()) == "AXTabButton"
+            }
+            guard buttons.count >= 2 else { continue }
+            return buttons.compactMap { try? $0.title() }
+        }
+        return nil
+    }
+
     static func windowsByBruteForce(_ pid: pid_t, app: NSRunningApplication? = nil) -> [AXUIElement] {
         DebugLogger.measureSlow("windowsByBruteForce", thresholdMs: 100, details: "PID: \(pid)") {
             var token = Data(count: 20)
@@ -130,8 +143,55 @@ extension AXUIElement {
             let brute = windowsByBruteForce(pid, app: app)
             set.formUnion(brute)
 
-            return Array(set)
+            return dedupeTabSiblings(Array(set), appElement: appElement)
         }
+    }
+
+    private static func dedupeTabSiblings(_ windows: [AXUIElement], appElement: AXUIElement) -> [AXUIElement] {
+        guard let focused = try? appElement.focusedWindow(),
+              let groupTitles = try? focused.tabGroupTitles()
+        else { return windows }
+
+        let tabTitles = Set(groupTitles.filter { !$0.isEmpty })
+        guard tabTitles.count >= 2 else { return windows }
+
+        let titles = windows.map { (try? $0.title()) ?? "" }
+        let focusedIndex = windows.firstIndex(of: focused)
+        let keepIndices = selectTabDedupSurvivors(
+            windowTitles: titles,
+            focusedIndex: focusedIndex,
+            tabTitles: tabTitles
+        )
+        var kept = keepIndices.sorted().map { windows[$0] }
+        if focusedIndex == nil { kept.append(focused) }
+        return kept
+    }
+
+    static func selectTabDedupSurvivors(
+        windowTitles: [String],
+        focusedIndex: Int?,
+        tabTitles: Set<String>
+    ) -> Set<Int> {
+        var survivors = Set<Int>()
+        var tabRepresentativeChosen = false
+        for (i, title) in windowTitles.enumerated() {
+            if tabTitles.contains(title) {
+                if i == focusedIndex {
+                    survivors.insert(i)
+                    tabRepresentativeChosen = true
+                }
+            } else {
+                survivors.insert(i)
+            }
+        }
+        // No fallback when focusedIndex is nil: the caller appends the focused
+        // window itself, which already represents the tab group.
+        if !tabRepresentativeChosen, focusedIndex != nil,
+           let first = windowTitles.firstIndex(where: { tabTitles.contains($0) })
+        {
+            survivors.insert(first)
+        }
+        return survivors
     }
 
     func isMinimized() throws -> Bool {
